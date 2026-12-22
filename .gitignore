@@ -1,0 +1,12 @@
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+data/
+*.html
+analysis_files/
+notes.md
+.Rproj.user
+.httr-oauth
+.DS_Store
+.quarto

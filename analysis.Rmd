@@ -1,0 +1,528 @@
+---
+title: "Risk and Reward When Trailing"
+author: "Nancy Nakyung Kwak"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, message = FALSE}
+library(tidyverse)
+events <- readRDS("data/events_pl1516.rds")
+library(lmtest)     # coeftest()
+library(sandwich)   # clustered standard errors
+dir.create("figures", showWarnings = FALSE)
+```
+
+```{r step2-game-state}
+# All goals (including own goals), with time in seconds
+goals <- events %>%
+  filter((type.name == "Shot" & shot.outcome.name == "Goal") | type.name == "Own Goal For") %>%
+  transmute(match_id, scorer = team.name, gt = minute * 60 + second)
+
+# Open-play passes in regulation time
+passes <- events %>%
+  filter(type.name == "Pass", period <= 2,
+         is.na(pass.type.name) | pass.type.name %in% c("Recovery", "Interception"),
+         !pass.outcome.name %in% c("Unknown", "Injury Clearance"),
+         !is.na(location.x), !is.na(pass.end_location.x)) %>%
+  mutate(t = minute * 60 + second,
+         complete = as.numeric(is.na(pass.outcome.name)))
+
+# Goals for/against before each pass
+score <- passes %>%
+  select(id, match_id, team.name, t) %>%
+  inner_join(goals, by = "match_id", relationship = "many-to-many") %>%
+  filter(gt < t) %>%
+  group_by(id) %>%
+  summarise(gf = sum(scorer == team.name), ga = sum(scorer != team.name), .groups = "drop")
+
+passes <- passes %>%
+  left_join(score, by = "id") %>%
+  mutate(gf = coalesce(gf, 0L), ga = coalesce(ga, 0L), gd = gf - ga,
+         state = factor(case_when(gd > 0 ~ "Leading", gd < 0 ~ "Trailing", TRUE ~ "Tied"),
+                        levels = c("Tied", "Leading", "Trailing")))
+
+nrow(passes)
+count(passes, state)
+mean(passes$complete)
+```
+
+```{r check-leakage}
+chk <- events %>%
+  group_by(match_id) %>%
+  mutate(next_type = lead(type.name), next_team = lead(team.name),
+         next_x = lead(location.x), next_y = lead(location.y)) %>%
+  ungroup() %>%
+  filter(type.name == "Pass", pass.outcome.name == "Incomplete",
+         next_team != team.name, !is.na(next_x)) %>%
+  mutate(dist = sqrt((pass.end_location.x - (120 - next_x))^2 +
+                     (pass.end_location.y - (80 - next_y))^2))
+
+count(chk, next_type, sort = TRUE) %>% head(5)   # what the opponent did next
+summary(chk$dist)                                 # distance in yards
+```
+
+```{r step3-risk}
+# Predictors
+passes <- passes %>%
+  mutate(pressure = as.numeric(!is.na(under_pressure) & under_pressure),
+         body = ifelse(pass.body_part.name %in% c("Right Foot", "Left Foot"), "Foot", "Other"),
+         height = coalesce(pass.height.name, "Ground Pass"))
+
+# Logistic regression: P(pass completed)
+comp_fit <- glm(complete ~ pass.length + I(pass.length^2) + abs(pass.angle) +
+                  location.x + abs(location.y - 40) +
+                  pass.end_location.x + abs(pass.end_location.y - 40) +
+                  height + body + pressure,
+                data = passes, family = binomial)
+
+round(summary(comp_fit)$coefficients, 4)
+
+# Risk = 1 - predicted completion probability
+passes <- passes %>%
+  mutate(p_complete = predict(comp_fit, type = "response"),
+         risk = 1 - p_complete)
+
+summary(passes$risk)
+```
+
+```{r step4-xt}
+# 1. Pitch grid: 16 x 12 = 192 zones -----------------------------------
+nx <- 16; ny <- 12
+N <- nx * ny
+cell <- function(x, y) {
+  cx <- pmin(pmax(floor(x / (120 / nx)) + 1, 1), nx)
+  cy <- pmin(pmax(floor(y / (80 / ny)) + 1, 1), ny)
+  (cy - 1) * nx + cx                       # zone number from 1 to 192
+}
+
+# 2. Shots and passes with their zones ---------------------------------
+shots <- events %>%
+  filter(type.name == "Shot", period <= 2, shot.type.name == "Open Play",
+         !is.na(location.x)) %>%
+  mutate(c0 = cell(location.x, location.y))
+
+passes <- passes %>%
+  mutate(c0 = cell(location.x, location.y),
+         c1 = cell(pass.end_location.x, pass.end_location.y))
+
+# 3. s(z), g(z), m(z) --------------------------------------------------
+n_shot <- tabulate(shots$c0, N)
+n_goal <- tabulate(shots$c0[shots$shot.outcome.name == "Goal"], N)
+n_move <- tabulate(passes$c0, N)
+
+s_prob <- ifelse(n_shot + n_move > 0, n_shot / (n_shot + n_move), 0)  # P(shoot)
+g_prob <- ifelse(n_shot > 0, n_goal / n_shot, 0)                      # P(goal | shot)
+m_prob <- 1 - s_prob                                                   # P(move)
+
+# 4. Transition matrix T(z -> z') --------------------------------------
+counts <- passes %>% filter(complete == 1) %>% count(c0, c1)
+Tm <- matrix(0, N, N)
+Tm[cbind(counts$c0, counts$c1)] <- counts$n
+Tm <- Tm / pmax(n_move, 1)       # divide by ALL passes from z (incl. failed)
+
+# 5. Iterate the xT formula --------------------------------------------
+xT <- rep(0, N)
+for (i in 1:50) xT <- s_prob * g_prob + m_prob * as.vector(Tm %*% xT)
+
+max(xT)
+
+# 6. Heat map ------------------------------------------------------------
+xt_df <- expand.grid(cx = 1:nx, cy = 1:ny) %>% mutate(xT = xT[(cy - 1) * nx + cx])
+ggplot(xt_df, aes(cx, cy, fill = xT)) + geom_tile() +
+  scale_fill_gradient(low = "white", high = "firebrick") +
+  labs(title = "Expected threat by pitch zone (PL 2015/16)",
+       subtitle = "Attacking left to right", x = "", y = "") +
+  theme_minimal()
+
+summary(rowSums(Tm))  
+```
+
+```{r step4-reward}
+passes <- passes %>%
+  mutate(xT_start = xT[c0],                  # threat where the pass starts
+         xT_end   = xT[c1],                  # threat where the pass ends
+         reward   = xT_end - xT_start,       # threat gained if completed
+         ev       = p_complete * reward - (1 - p_complete) * xT_start)
+
+summary(passes$reward)
+summary(passes$ev)
+```
+
+```{r step5a-descriptive}
+passes <- passes %>%
+  mutate(min_bucket = cut(minute, c(-1, 15, 30, 45, 60, 75, 120),
+                          labels = c("0-15", "16-30", "31-45", "46-60", "61-75", "76+")))
+
+# Overall average by game state
+passes %>% group_by(state) %>%
+  summarise(n = n(), risk = mean(risk), reward = mean(reward))
+
+# Average by game state and minute
+by_min <- passes %>% group_by(state, min_bucket) %>%
+  summarise(n = n(), risk = mean(risk), reward = mean(reward), .groups = "drop")
+
+ggplot(by_min, aes(min_bucket, risk, color = state, group = state)) +
+  geom_line() + geom_point() +
+  labs(title = "Average pass risk by game state and minute",
+       x = "Minute", y = "Mean risk", color = "") +
+  theme_minimal()
+
+ggplot(by_min, aes(min_bucket, reward, color = state, group = state)) +
+  geom_line() + geom_point() +
+  labs(title = "Average pass reward by game state and minute",
+       x = "Minute", y = "Mean reward (xT gained)", color = "") +
+  theme_minimal()
+
+ggsave("figures/fig2_reward.png", width = 6.5, height = 4.5, dpi = 300)
+```
+
+```{r step5b-regression}
+passes <- passes %>% mutate(min_c = (minute - 45) / 90)   # 0 = minute 45, 1 unit = 90 min
+terms <- c("stateLeading", "stateTrailing", "min_c",
+           "stateLeading:min_c", "stateTrailing:min_c")
+
+fit_risk <- lm(risk ~ state * min_c + factor(team.name), data = passes)
+round(coeftest(fit_risk, vcov = vcovCL(fit_risk, cluster = ~match_id))[terms, ], 4)
+
+fit_reward <- lm(reward ~ state * min_c + factor(team.name), data = passes)
+round(coeftest(fit_reward, vcov = vcovCL(fit_reward, cluster = ~match_id))[terms, ], 5)
+```
+
+```{r step6-possession}
+# 1. One row per possession
+poss <- passes %>%
+  arrange(match_id, period, t) %>%
+  group_by(match_id, possession, team.name) %>%
+  summarise(mean_risk = mean(risk), n_pass = n(), state = first(state),
+            .groups = "drop")
+
+# 2. Shots and xG in each possession
+poss_shots <- events %>%
+  filter(type.name == "Shot", period <= 2) %>%
+  group_by(match_id, possession, team.name) %>%
+  summarise(shots = n(), xg = sum(shot.statsbomb_xg, na.rm = TRUE), .groups = "drop")
+
+poss <- poss %>%
+  left_join(poss_shots, by = c("match_id", "possession", "team.name")) %>%
+  mutate(shots = coalesce(shots, 0L), xg = coalesce(xg, 0),
+         had_shot = as.numeric(shots > 0))
+
+nrow(poss)
+poss %>% group_by(state) %>%
+  summarise(n = n(), shot_rate = mean(had_shot), xg_per_poss = mean(xg))
+
+# 3. Does riskier passing go with more xG? (team effects, clustered by match)
+fit_xg <- lm(xg ~ mean_risk * state + n_pass + factor(team.name), data = poss)
+terms6 <- c("mean_risk", "stateLeading", "stateTrailing",
+            "mean_risk:stateLeading", "mean_risk:stateTrailing")
+round(coeftest(fit_xg, vcov = vcovCL(fit_xg, cluster = ~match_id))[terms6, ], 5)
+```
+
+```{r step6b-ev}
+passes <- passes %>% mutate(risk_q = ntile(risk, 4))   # 1 = safest, 4 = riskiest
+
+ev_tbl <- passes %>% group_by(state, risk_q) %>%
+  summarise(n = n(),
+            completion = mean(complete),
+            reward_if_completed = mean(reward[complete == 1]),
+            ev = mean(ev), .groups = "drop")
+ev_tbl
+
+ggplot(ev_tbl, aes(factor(risk_q), ev, fill = state)) +
+  geom_col(position = "dodge") +
+  labs(title = "Expected value of a pass by risk quartile and game state",
+       subtitle = "Quartile 4 = riskiest passes",
+       x = "Risk quartile", y = "Mean expected value (xT)", fill = "") +
+  theme_minimal()
+```
+
+```{r b1-split}
+set.seed(372)                                   # makes the random split reproducible
+match_ids <- unique(passes$match_id)
+test_ids  <- sample(match_ids, size = round(0.2 * length(match_ids)))
+
+passes <- passes %>%
+  mutate(split = ifelse(match_id %in% test_ids, "test", "train"))
+
+passes %>% group_by(split) %>%
+  summarise(matches = n_distinct(match_id), passes = n(), completion = mean(complete))
+```
+
+```{r b2-logistic}
+# Evaluation metrics
+auc <- function(y, p) {
+  r <- rank(p)
+  n1 <- as.numeric(sum(y == 1)); n0 <- as.numeric(sum(y == 0))   # avoid integer overflow
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+brier <- function(y, p) mean((p - y)^2)
+
+passes <- passes %>%
+  mutate(after_win = as.numeric(pass.type.name %in% c("Recovery", "Interception")))
+train <- filter(passes, split == "train")
+test  <- filter(passes, split == "test")
+
+# Leaky model = the original (uses end location and length)
+f_leaky <- complete ~ pass.length + I(pass.length^2) + abs(pass.angle) +
+  location.x + abs(location.y - 40) +
+  pass.end_location.x + abs(pass.end_location.y - 40) +
+  height + body + pressure
+
+# Honest model = only what is known when the pass is made
+f_honest <- complete ~ abs(pass.angle) + location.x + abs(location.y - 40) +
+  height + body + pressure + after_win + play_pattern.name
+
+m_leaky  <- glm(f_leaky,  data = train, family = binomial)
+m_honest <- glm(f_honest, data = train, family = binomial)
+
+p_leaky  <- predict(m_leaky,  newdata = test, type = "response")
+p_honest <- predict(m_honest, newdata = test, type = "response")
+
+tibble(model = c("baseline (predict the average)", "logistic - leaky", "logistic - honest"),
+       AUC   = c(0.5, auc(test$complete, p_leaky), auc(test$complete, p_honest)),
+       Brier = c(brier(test$complete, mean(train$complete)),
+                 brier(test$complete, p_leaky), brier(test$complete, p_honest)))
+```
+
+```{r b3-xgboost}
+library(xgboost)
+
+# Build the feature matrix on ALL passes, then split (keeps columns identical)
+fit_eval_xgb <- function(f) {
+  X <- model.matrix(f, data = passes)[, -1]          # drop intercept column
+  stopifnot(nrow(X) == nrow(passes))                 # no rows dropped
+  is_train <- passes$split == "train"
+  dtrain <- xgb.DMatrix(X[is_train, ], label = passes$complete[is_train])
+  model <- xgb.train(params = list(objective = "binary:logistic",
+                                   eta = 0.1, max_depth = 6),
+                     data = dtrain, nrounds = 300, verbose = 0)
+  predict(model, xgb.DMatrix(X[!is_train, ]))
+}
+
+px_leaky  <- fit_eval_xgb(f_leaky)
+px_honest <- fit_eval_xgb(f_honest)
+
+results <- tibble(
+  model = c("baseline", "logistic - leaky", "logistic - honest",
+            "xgboost - leaky", "xgboost - honest"),
+  AUC   = c(0.5, auc(test$complete, p_leaky), auc(test$complete, p_honest),
+            auc(test$complete, px_leaky), auc(test$complete, px_honest)),
+  Brier = c(brier(test$complete, mean(train$complete)),
+            brier(test$complete, p_leaky), brier(test$complete, p_honest),
+            brier(test$complete, px_leaky), brier(test$complete, px_honest)))
+results
+```
+
+```{r b4-calibration}
+calib <- tibble(y = test$complete,
+                `logistic - honest` = p_honest,
+                `xgboost - honest`  = px_honest) %>%
+  pivot_longer(-y, names_to = "model", values_to = "p") %>%
+  group_by(model) %>%
+  mutate(bin = ntile(p, 10)) %>%                 # 10 groups by predicted probability
+  group_by(model, bin) %>%
+  summarise(pred = mean(p), obs = mean(y), .groups = "drop")
+
+ggplot(calib, aes(pred, obs, color = model)) +
+  geom_abline(linetype = "dashed", color = "grey50") +   # perfect calibration
+  geom_line() + geom_point() +
+  coord_equal() +
+  labs(title = "Calibration on test matches",
+       x = "Mean predicted P(complete)", y = "Observed completion rate", color = "") +
+  theme_minimal()
+
+ggsave("figures/fig1_calibration.png", width = 6.5, height = 4.5, dpi = 300)
+```
+
+```{r b5-cv}
+set.seed(372)
+X_h <- model.matrix(f_honest, data = passes)[, -1]
+is_train <- passes$split == "train"
+dtrain_h <- xgb.DMatrix(X_h[is_train, ], label = passes$complete[is_train])
+
+# 5 folds by MATCH, inside the training set only
+train_matches <- unique(passes$match_id[is_train])
+fold_of_match <- sample(rep(1:5, length.out = length(train_matches)))
+fold_id <- fold_of_match[match(passes$match_id[is_train], train_matches)]
+folds <- lapply(1:5, function(k) which(fold_id == k))
+
+cv_res <- lapply(c(4, 6, 8), function(d) {
+  cv <- xgb.cv(params = list(objective = "binary:logistic", eval_metric = "auc",
+                             max_depth = d, eta = 0.1),
+               data = dtrain_h, nrounds = 400, folds = folds,
+               early_stopping_rounds = 25, verbose = 0)
+  log  <- cv$evaluation_log
+  best <- which.max(log$test_auc_mean)
+  tibble(max_depth = d, best_nrounds = best,
+         train_auc = log$train_auc_mean[best], cv_auc = log$test_auc_mean[best])
+})
+bind_rows(cv_res) %>% mutate(gap = train_auc - cv_auc)
+```
+
+```{r b6-crossfit}
+set.seed(372)
+all_matches <- unique(passes$match_id)
+cf_fold <- sample(rep(1:5, length.out = length(all_matches)))
+passes$cf_fold <- cf_fold[match(passes$match_id, all_matches)]
+
+X_h <- model.matrix(f_honest, data = passes)[, -1]
+passes$p_honest <- NA_real_
+
+for (k in 1:5) {
+  tr <- passes$cf_fold != k                          # train on the other 4 folds
+  model <- xgb.train(params = list(objective = "binary:logistic",
+                                   eta = 0.1, max_depth = 4),
+                     data = xgb.DMatrix(X_h[tr, ], label = passes$complete[tr]),
+                     nrounds = 384, verbose = 0)
+  passes$p_honest[!tr] <- predict(model, xgb.DMatrix(X_h[!tr, ]))   # predict fold k
+  message("Fold ", k, " done")
+}
+
+passes <- passes %>% mutate(risk_honest = 1 - p_honest)
+
+summary(passes$risk_honest)
+cor(passes$risk, passes$risk_honest)                   # old vs honest risk
+auc(passes$complete, passes$p_honest)                  # out-of-fold AUC
+
+passes %>% group_by(complete) %>%
+  summarise(old_risk = mean(risk), honest_risk = mean(risk_honest))
+```
+
+```{r b7-honest-rerun}
+cl <- function(fit, keep) round(coeftest(fit, vcov = vcovCL(fit, cluster = ~match_id))[keep, ], 5)
+
+# Step 5b: old risk vs honest risk
+fit_risk_h <- lm(risk_honest ~ state * min_c + factor(team.name), data = passes)
+cl(fit_risk, terms)      # old (leaky) risk
+cl(fit_risk_h, terms)    # honest risk
+
+# Step 6: rebuild possessions with honest risk
+poss_h <- passes %>%
+  arrange(match_id, period, t) %>%
+  group_by(match_id, possession, team.name) %>%
+  summarise(mean_risk = mean(risk_honest), n_pass = n(), state = first(state),
+            .groups = "drop") %>%
+  left_join(poss_shots, by = c("match_id", "possession", "team.name")) %>%
+  mutate(shots = coalesce(shots, 0L), xg = coalesce(xg, 0))
+
+fit_xg_h <- lm(xg ~ mean_risk * state + n_pass + factor(team.name), data = poss_h)
+cl(fit_xg, terms6)       # old (leaky) risk
+cl(fit_xg_h, terms6)     # honest risk
+```
+
+```{r a1-long-balls}
+passes <- passes %>%
+  mutate(long_ball = as.numeric(location.x < 60 & height == "High Pass"))
+
+# What do long balls look like?
+passes %>% group_by(long_ball) %>%
+  summarise(n = n(), share = n() / nrow(passes),
+            completion = mean(complete), risk = mean(risk_honest),
+            reward_if_completed = mean(reward[complete == 1]))
+
+# How often do teams play them, by game state and minute?
+lb <- passes %>% group_by(state, min_bucket) %>%
+  summarise(long_ball_share = mean(long_ball), .groups = "drop")
+
+ggplot(lb, aes(min_bucket, long_ball_share, color = state, group = state)) +
+  geom_line() + geom_point() +
+  labs(title = "Share of passes that are long balls from own half",
+       x = "Minute", y = "Share of passes", color = "") +
+  theme_minimal()
+```
+
+```{r a2-without-long-balls}
+fit_risk_nolb <- lm(risk_honest ~ state * min_c + factor(team.name),
+                    data = filter(passes, long_ball == 0))
+cl(fit_risk_h, terms)       # all passes
+cl(fit_risk_nolb, terms)    # without long balls
+```
+
+```{r a3-wald-test}
+# One model: does the time slope differ for long balls, and by state?
+fit_full <- lm(risk_honest ~ state * min_c * long_ball + factor(team.name), data = passes)
+fit_base <- lm(risk_honest ~ state * min_c + long_ball + factor(team.name), data = passes)
+
+cl(fit_full, grep("min_c", names(coef(fit_full)), value = TRUE))
+
+# Cluster-robust Wald test: do the long-ball x time terms matter?
+waldtest(fit_base, fit_full, vcov = function(x) vcovCL(x, cluster = ~match_id))
+```
+
+```{r a4-pressure}
+lb_detail <- passes %>% filter(long_ball == 1) %>%
+  group_by(state, min_bucket) %>%
+  summarise(n = n(),
+            pressure_share = mean(pressure),     # share played under pressure
+            mean_start_x   = mean(location.x),   # how deep (0 = own goal line)
+            .groups = "drop")
+lb_detail
+
+ggplot(lb_detail, aes(min_bucket, pressure_share, color = state, group = state)) +
+  geom_line() + geom_point() +
+  labs(title = "Share of long balls played under pressure",
+       x = "Minute", y = "Share under pressure", color = "") +
+  theme_minimal()
+```
+
+```{r c-bootstrap}
+# Honest expected value and honest risk quartiles
+passes <- passes %>%
+  mutate(ev_honest = p_honest * reward - (1 - p_honest) * xT_start,
+         risk_q_h  = ntile(risk_honest, 4))
+
+# Sums per match make the bootstrap fast
+match_sums <- passes %>%
+  group_by(match_id, state, risk_q_h) %>%
+  summarise(s = sum(ev_honest), n = n(), .groups = "drop")
+
+set.seed(372)
+ids <- unique(passes$match_id)
+boot <- map_dfr(1:500, function(b) {
+  tibble(match_id = sample(ids, replace = TRUE)) %>%           # resample MATCHES
+    inner_join(match_sums, by = "match_id", relationship = "many-to-many") %>%
+    group_by(state, risk_q_h) %>%
+    summarise(ev = sum(s) / sum(n), .groups = "drop") %>%
+    mutate(b = b)
+})
+
+# 1. EV by state and risk quartile, with 95% CI
+ev_ci <- boot %>%
+  group_by(state, risk_q_h) %>%
+  summarise(lo = quantile(ev, 0.025),
+            hi = quantile(ev, 0.975),
+            ev = median(ev),
+            .groups = "drop")
+
+ggplot(ev_ci, aes(factor(risk_q_h), ev, fill = state)) +
+  geom_col(position = position_dodge(0.9)) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), position = position_dodge(0.9), width = 0.25) +
+  labs(title = "Expected value of a pass by honest risk quartile (95% bootstrap CI)",
+       x = "Risk quartile (4 = riskiest)", y = "Mean expected value (xT)", fill = "") +
+  theme_minimal()
+
+ggsave("figures/fig3_ev_bootstrap.png", width = 6.5, height = 4.5, dpi = 300)
+
+# 2. How much worse is quartile 4 than quartile 3, in each state?
+drops <- boot %>%
+  filter(risk_q_h %in% 3:4) %>%
+  pivot_wider(names_from = risk_q_h, values_from = ev, names_prefix = "q") %>%
+  mutate(drop = 1 - q4 / q3)
+
+drops %>%
+  group_by(state) %>%
+  summarise(lo = quantile(drop, 0.025),
+            hi = quantile(drop, 0.975),
+            drop = median(drop))
+
+# 3. Is the drop smaller when trailing than when tied?
+drops %>%
+  select(b, state, drop) %>%
+  pivot_wider(names_from = state, values_from = drop) %>%
+  mutate(diff = Tied - Trailing) %>%
+  summarise(lo = quantile(diff, 0.025),
+            hi = quantile(diff, 0.975),
+            diff = median(diff))
+```
+
