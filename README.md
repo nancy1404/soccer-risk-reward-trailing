@@ -38,6 +38,7 @@ A follow-up to a MAN 372T (Sports Analytics) group project, re-tested on the
 | `00_explore_one_match.R` | Exploration of a single match |
 | `figures/` | Figures used in the paper |
 | `renv.lock` | Package versions |
+| `original_project/` | Original group project: slides, abstract, and code (Fall 2026) |
 
 ## Reproduce
 
